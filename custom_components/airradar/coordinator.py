@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
+from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
@@ -25,6 +27,7 @@ from .const import (
     CONF_DISTANCE_KM,
     CONF_NOTIFICATIONS,
     CONF_NOTIFY_SERVICE,
+    CONF_PASSAGE_SOURCE,
     CONF_POLL_INTERVAL,
     DEFAULT_ALTITUDE_M,
     DEFAULT_DISTANCE_KM,
@@ -33,6 +36,10 @@ from .const import (
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
     HYSTERESIS_KM,
+    MAX_POSITION_AGE,
+    MAX_RADAR_AIRCRAFT,
+    MIN_PASSAGE_GRACE,
+    PASSAGE_CLOUD,
     USER_AGENT,
 )
 
@@ -56,6 +63,7 @@ def _distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         math.sin(d_phi / 2) ** 2
         + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2
     )
+    a = min(1.0, max(0.0, a))
     return radius_km * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
@@ -70,7 +78,7 @@ def _altitude_m(aircraft: dict[str, Any]) -> float | None:
         feet = float(raw)
     except (TypeError, ValueError):
         return None
-    return feet * 0.3048
+    return feet * 0.3048 if math.isfinite(feet) else None
 
 
 def _callsign(aircraft: dict[str, Any]) -> str:
@@ -83,6 +91,30 @@ def _aircraft_id(aircraft: dict[str, Any]) -> str:
     return str(aircraft.get("hex") or _callsign(aircraft) or "").strip()
 
 
+def _finite_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _retry_after(value: str | None) -> float:
+    if value is None:
+        return 60
+    try:
+        delay = float(value)
+        return max(1, delay) if math.isfinite(delay) else 60
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(1, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return 60
+
+
 class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Poll ADS-B data and detect aircraft passages."""
 
@@ -90,14 +122,15 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Initialize AirRadar."""
         self.entry = entry
         self.session: ClientSession = async_get_clientsession(hass)
-        self._active_ids: set[str] = set()
+        self._active_ids: dict[str, float] = {}
+        self._provider_not_before: dict[str, float] = {}
+        self._last_success: datetime | None = None
         self._initialized = False
         self._passage_listeners: set[Callable[[dict[str, Any]], None]] = set()
         self._enrichment_cache: dict[str, tuple[datetime, dict[str, str]]] = {}
         self.last_passage: dict[str, Any] | None = None
         self.last_error: str | None = None
         self.current_provider: str | None = None
-        self._last_api_warning: datetime | None = None
 
         super().__init__(
             hass,
@@ -152,131 +185,80 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for listener in tuple(self._passage_listeners):
             listener(passage)
 
-    def _clear_http_dns_cache(self) -> None:
-        """Clear aiohttp DNS cache after a transient resolver failure."""
-        connector = self.session.connector
-        clear_dns_cache = getattr(connector, "clear_dns_cache", None)
-        if callable(clear_dns_cache):
-            try:
-                clear_dns_cache()
-                _LOGGER.debug("Cache DNS HTTP vidé après une erreur réseau")
-            except Exception:  # pragma: no cover - defensive for HA connector wrappers
-                _LOGGER.debug("Impossible de vider le cache DNS HTTP", exc_info=True)
+    @property
+    def passage_source(self) -> str:
+        """Select a single source for new passages."""
+        return _setting(self.entry, CONF_PASSAGE_SOURCE, PASSAGE_CLOUD)
 
     async def _async_get_json(
-        self, url: str, timeout: int = 10
+        self, url: str, timeout: float = 5
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
-        """Fetch JSON, retrying once after network/DNS failures."""
-        last_error: Exception | None = None
-
-        for attempt in range(2):
-            try:
-                async with asyncio.timeout(timeout):
-                    async with self.session.get(
-                        url,
-                        headers={"Accept": "application/json", "User-Agent": USER_AGENT},
-                    ) as response:
-                        headers = dict(response.headers)
-                        if response.status == 204:
-                            return response.status, {}, headers
-
-                        body = await response.text()
-                        if not body.strip():
-                            return response.status, {}, headers
-
-                        try:
-                            content = json.loads(body)
-                        except (json.JSONDecodeError, TypeError) as err:
-                            snippet = " ".join(body[:120].split())
-                            raise UpdateFailed(
-                                f"Réponse non JSON (HTTP {response.status}: {snippet or 'vide'})"
-                            ) from err
-
-                        if not isinstance(content, dict):
-                            raise UpdateFailed(
-                                f"Réponse JSON inattendue (HTTP {response.status})"
-                            )
-
-                        return response.status, content, headers
-
-            except TimeoutError as err:
-                last_error = err
-                if attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-            except ClientError as err:
-                last_error = err
-                if attempt == 0:
-                    self._clear_http_dns_cache()
-                    await asyncio.sleep(0.5)
-                    continue
-            except UpdateFailed:
-                raise
-
-        if isinstance(last_error, TimeoutError):
-            raise UpdateFailed("Délai dépassé lors de l'appel API") from last_error
-        raise UpdateFailed(f"Erreur réseau: {last_error}") from last_error
+        """Read a bounded JSON response without losing error status or headers."""
+        try:
+            async with asyncio.timeout(timeout):
+                async with self.session.get(
+                    url,
+                    headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+                ) as response:
+                    headers = {key.lower(): value for key, value in response.headers.items()}
+                    if response.status != 200:
+                        return response.status, {}, headers
+                    limit = 1024 * 1024
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(16384):
+                        if len(body) + len(chunk) > limit:
+                            raise UpdateFailed("Réponse ADS-B trop volumineuse")
+                        body.extend(chunk)
+                    content = json.loads(body)
+                    if not isinstance(content, dict):
+                        raise UpdateFailed("Objet JSON attendu")
+                    return response.status, content, headers
+        except (ClientError, TimeoutError, ValueError) as err:
+            raise UpdateFailed(type(err).__name__) from err
 
     async def _async_fetch_aircraft(self) -> list[dict[str, Any]]:
-        """Fetch aircraft, automatically falling back to another ADS-B provider."""
-        lat = float(self.hass.config.latitude)
-        lon = float(self.hass.config.longitude)
+        """Try available providers, preferring the last healthy one."""
+        latitude = float(self.hass.config.latitude)
+        longitude = float(self.hass.config.longitude)
+        radius_nm = (self.distance_limit_km + HYSTERESIS_KM + 2.0) / 1.852
+        failures = []
+        providers = sorted(ADSB_PROVIDERS, key=lambda provider: provider[0] != self.current_provider)
 
-        radius_km = self.distance_limit_km + HYSTERESIS_KM + 2.0
-        radius_nm = max(1.0, min(250.0, radius_km / 1.852))
-
-        failures: list[str] = []
-        retry_after = 60.0
-
-        for provider_name, url_template in ADSB_PROVIDERS:
-            url = url_template.format(
-                lat=f"{lat:.6f}",
-                lon=f"{lon:.6f}",
-                radius_nm=f"{radius_nm:.1f}",
-            )
-
+        for name, template, minimum_interval in providers:
+            if monotonic() < self._provider_not_before.get(name, 0):
+                continue
+            url = template.format(lat=f"{latitude:.6f}", lon=f"{longitude:.6f}", radius_nm=f"{radius_nm:.1f}")
+            self._provider_not_before[name] = monotonic() + minimum_interval
             try:
                 status, content, headers = await self._async_get_json(url)
             except UpdateFailed as err:
-                failures.append(f"{provider_name}: {err}")
-                continue
-
-            if status == 429:
-                try:
-                    retry_after = max(
-                        retry_after,
-                        max(10.0, min(900.0, float(headers.get("Retry-After", 60)))),
-                    )
-                except (TypeError, ValueError):
-                    pass
-                failures.append(f"{provider_name}: HTTP 429")
+                failures.append(f"{name} · {err}")
+                self._delay_provider(name, 60)
                 continue
 
             if status != 200:
-                failures.append(f"{provider_name}: HTTP {status}")
+                failures.append(f"{name} · HTTP {status}")
+                delay = _retry_after(headers.get("retry-after")) if status in (429, 503) else 60
+                if status in (401, 403):
+                    delay = 3600
+                self._delay_provider(name, delay)
                 continue
 
-            aircraft = content.get("ac", [])
+            aircraft = content.get("ac")
             if not isinstance(aircraft, list):
-                failures.append(f"{provider_name}: champ 'ac' invalide")
+                failures.append(f"{name} · liste ac absente ou invalide")
+                self._delay_provider(name, 60)
                 continue
 
-            if self.current_provider != provider_name:
-                if self.current_provider is not None:
-                    _LOGGER.info(
-                        "Source ADS-B basculée de %s vers %s",
-                        self.current_provider,
-                        provider_name,
-                    )
-                self.current_provider = provider_name
-
+            if self.current_provider and self.current_provider != name:
+                _LOGGER.info("Source ADS-B basculée de %s vers %s", self.current_provider, name)
+            self.current_provider = name
             return [item for item in aircraft if isinstance(item, dict)]
 
-        details = " | ".join(failures) if failures else "aucun détail"
-        raise UpdateFailed(
-            f"Aucune source ADS-B disponible ({details})",
-            retry_after=retry_after,
-        )
+        raise UpdateFailed(" / ".join(failures) or self.last_error or "Sources ADS-B en attente")
+
+    def _delay_provider(self, name: str, seconds: float) -> None:
+        self._provider_not_before[name] = max(self._provider_not_before[name], monotonic() + seconds)
 
     async def _async_enrich_callsign(self, callsign: str) -> dict[str, str]:
         """Get airline and route from ADSBDB, with a six-hour cache."""
@@ -286,19 +268,20 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         now = datetime.now(timezone.utc)
         cached = self._enrichment_cache.get(callsign)
-        if cached and now - cached[0] < timedelta(hours=6):
+        if cached and now < cached[0]:
             return cached[1]
 
         url = ADSBDB_URL.format(callsign=quote(callsign, safe=""))
 
         try:
-            status, content, _ = await self._async_get_json(url, timeout=8)
+            status, content, _ = await self._async_get_json(url, timeout=2)
         except UpdateFailed:
-            return {}
+            status, content = 0, {}
 
         result: dict[str, str] = {}
         if status == 200:
-            route = content.get("response", {}).get("flightroute", {})
+            response = content.get("response")
+            route = response.get("flightroute") if isinstance(response, dict) else None
             if isinstance(route, dict):
                 airline = route.get("airline") or {}
                 origin = route.get("origin") or {}
@@ -319,7 +302,10 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if origin_code and destination_code:
                         result["route"] = f"{origin_code} → {destination_code}"
 
-        self._enrichment_cache[callsign] = (now, result)
+        self._enrichment_cache.pop(callsign, None)
+        if len(self._enrichment_cache) >= 128:
+            self._enrichment_cache.pop(next(iter(self._enrichment_cache)))
+        self._enrichment_cache[callsign] = (now + timedelta(minutes=360 if result else 5), result)
         return result
 
     def _normalize_aircraft(
@@ -332,20 +318,19 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (TypeError, ValueError):
             return None
 
+        age = _finite_number(aircraft.get("seen_pos"))
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return None
+        if aircraft.get("seen_pos") is not None and (age is None or not 0 <= age <= MAX_POSITION_AGE):
+            return None
+
         altitude = _altitude_m(aircraft)
         aircraft_id = _aircraft_id(aircraft)
         if not aircraft_id:
             return None
 
-        try:
-            speed = float(aircraft.get("gs") or 0) * 1.852
-        except (TypeError, ValueError):
-            speed = 0.0
-
-        try:
-            heading = float(aircraft.get("track") or 0)
-        except (TypeError, ValueError):
-            heading = 0.0
+        speed = _finite_number(aircraft.get("gs"))
+        heading = _finite_number(aircraft.get("track"))
 
         distance = _distance_km(
             float(self.hass.config.latitude),
@@ -365,11 +350,12 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "model": str(aircraft.get("desc") or "").strip(),
             "distance_km": round(distance, 2),
             "altitude_m": round(altitude) if altitude is not None else None,
-            "speed_kmh": round(speed),
-            "heading_deg": round(heading),
+            "speed_kmh": round(speed * 1.852) if speed is not None else None,
+            "heading_deg": round(heading % 360) % 360 if heading is not None else None,
             "lat": lat,
             "lon": lon,
-            "on_ground": altitude is None,
+            "on_ground": aircraft.get("alt_baro") == "ground",
+            "position_age_seconds": age,
         }
 
     async def _async_notify(self, passage: dict[str, Any]) -> None:
@@ -435,106 +421,87 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_notify(passage)
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Poll ADS-B and update all AirRadar entities.
-
-        A temporary outage of every upstream provider must not prevent the
-        integration from loading. Keep the last known data (or an empty
-        snapshot during the very first refresh) and try again on the next poll.
-        """
+        """Refresh the live snapshot and keep historical passages during an outage."""
         try:
             raw_aircraft = await self._async_fetch_aircraft()
         except UpdateFailed as err:
             self.last_error = str(err)
-            now = datetime.now(timezone.utc)
+            live_available = self._last_success is not None and (
+                datetime.now(timezone.utc) - self._last_success
+                < max(timedelta(seconds=MAX_POSITION_AGE), self.update_interval * 2)
+            )
+            live = dict(self.data or {}) if live_available else {}
+            return self._snapshot(live, live_available)
 
-            if (
-                self._last_api_warning is None
-                or now - self._last_api_warning >= timedelta(minutes=10)
-            ):
-                _LOGGER.warning(
-                    "Sources ADS-B temporairement indisponibles; AirRadar "
-                    "conserve les dernières données et réessaiera automatiquement: %s",
-                    err,
-                )
-                self._last_api_warning = now
-
-            if self.data:
-                stale = dict(self.data)
-                stale["last_error"] = self.last_error
-                stale["adsb_provider"] = self.current_provider
-                return stale
-
-            return {
-                "nearest": None,
-                "aircraft_count": 0,
-                "eligible": [],
-                "alert_active": False,
-                "last_passage": self.last_passage,
-                "distance_limit_km": self.distance_limit_km,
-                "altitude_limit_m": self.altitude_limit_m,
-                "adsb_provider": self.current_provider,
-                "last_error": self.last_error,
-            }
-
-        planes: list[dict[str, Any]] = []
-        for raw in raw_aircraft:
-            plane = self._normalize_aircraft(raw)
-            if plane is not None:
-                planes.append(plane)
-
-        planes.sort(key=lambda item: item["distance_km"])
-
-        nearest: dict[str, Any] | None = planes[0] if planes else None
-        if nearest and nearest.get("callsign"):
-            enrichment = await self._async_enrich_callsign(nearest["callsign"])
-            if enrichment.get("company"):
-                nearest["company"] = enrichment["company"]
-            if enrichment.get("route"):
-                nearest["route"] = enrichment["route"]
-
-        max_distance = self.distance_limit_km
-        max_altitude = self.altitude_limit_m
-
-        nearby_ids: set[str] = set()
-        eligible: list[dict[str, Any]] = []
-
-        for plane in planes:
-            distance = float(plane["distance_km"])
-            altitude = plane.get("altitude_m")
-
-            if distance <= max_distance + HYSTERESIS_KM:
-                nearby_ids.add(plane["id"])
-
-            if (
-                not plane["on_ground"]
-                and altitude is not None
-                and distance <= max_distance
-                and float(altitude) <= max_altitude
-            ):
-                eligible.append(plane)
-
-        if not self._initialized:
-            self._active_ids = {plane["id"] for plane in eligible}
-            self._initialized = True
-        else:
-            self._active_ids.intersection_update(nearby_ids)
-
-            for plane in eligible:
-                if plane["id"] in self._active_ids:
-                    continue
-                self._active_ids.add(plane["id"])
-                await self._async_process_passage(plane)
-
+        self._last_success = datetime.now(timezone.utc)
         self.last_error = None
-        self._last_api_warning = None
-        return {
+        planes_by_id: dict[str, dict[str, Any]] = {}
+        for raw in raw_aircraft:
+            if (plane := self._normalize_aircraft(raw)) is None:
+                continue
+            previous = planes_by_id.get(plane["id"])
+            if previous is None or (plane["position_age_seconds"] or 0) < (previous["position_age_seconds"] or 0):
+                planes_by_id[plane["id"]] = plane
+        planes = sorted(planes_by_id.values(), key=lambda item: item["distance_km"])
+
+        nearest = planes[0] if planes else None
+        if nearest:
+            nearest.update(await self._async_enrich_callsign(nearest["callsign"]))
+
+        eligible, new_passages = self._observe_passages(planes)
+        for plane in new_passages:
+            await self._async_process_passage(plane)
+
+        return self._snapshot({
             "nearest": nearest,
             "aircraft_count": len(planes),
-            "eligible": eligible,
+            "aircraft": planes[:MAX_RADAR_AIRCRAFT],
             "alert_active": bool(eligible),
+        }, True)
+
+    def _observe_passages(
+        self, planes: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Keep a passage active through brief missed samples."""
+        now = monotonic()
+        grace = max(MIN_PASSAGE_GRACE, self.update_interval.total_seconds() * 3)
+        distance_limit = self.distance_limit_km
+        altitude_limit = self.altitude_limit_m
+        eligible = []
+        new = []
+        self._active_ids = {
+            plane_id: seen for plane_id, seen in self._active_ids.items() if now - seen < grace
+        }
+        for plane in planes:
+            plane_id = plane["id"]
+            distance = plane["distance_km"]
+            altitude = plane["altitude_m"]
+            if distance > distance_limit + HYSTERESIS_KM:
+                self._active_ids.pop(plane_id, None)
+                continue
+            already_active = plane_id in self._active_ids
+            if already_active:
+                self._active_ids[plane_id] = now
+            if not plane["on_ground"] and altitude is not None and altitude <= altitude_limit and distance <= distance_limit:
+                eligible.append(plane)
+                self._active_ids[plane_id] = now
+                if not already_active and self._initialized and self.passage_source == PASSAGE_CLOUD:
+                    new.append(plane)
+        self._initialized = True
+        return eligible, new
+
+    def _snapshot(self, live: dict[str, Any], available: bool) -> dict[str, Any]:
+        return {
+            "nearest": None,
+            "aircraft_count": None,
+            "aircraft": [],
+            "alert_active": None,
+            **live,
+            "live_available": available,
             "last_passage": self.last_passage,
-            "distance_limit_km": max_distance,
-            "altitude_limit_m": max_altitude,
+            "distance_limit_km": self.distance_limit_km,
+            "altitude_limit_m": self.altitude_limit_m,
             "adsb_provider": self.current_provider,
             "last_error": self.last_error,
+            "last_success": self._last_success.isoformat() if self._last_success else None,
         }

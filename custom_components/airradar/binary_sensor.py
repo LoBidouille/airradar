@@ -37,3 +37,8 @@ class AirRadarAlertBinarySensor(AirRadarEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         """Return alert state."""
         return bool((self.coordinator.data or {}).get("alert_active", False))
+
+    @property
+    def available(self) -> bool:
+        """Avoid reporting an alert state from an expired radar snapshot."""
+        return super().available and bool((self.coordinator.data or {}).get("live_available"))

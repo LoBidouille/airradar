@@ -24,6 +24,7 @@ class AirRadarSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[dict[str, Any]], StateType]
     attrs_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    requires_live: bool = True
 
 
 def _nearest(data: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +104,7 @@ SENSORS: tuple[AirRadarSensorDescription, ...] = (
         icon="mdi:airplane-clock",
         value_fn=lambda d: _last(d).get("callsign"),
         attrs_fn=lambda d: _last(d) or None,
+        requires_live=False,
     ),
     AirRadarSensorDescription(
         key="last_passage_distance",
@@ -111,6 +113,7 @@ SENSORS: tuple[AirRadarSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfLength.KILOMETERS,
         suggested_display_precision=2,
         value_fn=lambda d: _last(d).get("distance_km"),
+        requires_live=False,
     ),
 )
 
@@ -144,6 +147,14 @@ class AirRadarSensor(AirRadarEntity, SensorEntity):
         self._attr_icon = description.icon
         self._attr_native_unit_of_measurement = description.native_unit_of_measurement
         self._attr_suggested_display_precision = description.suggested_display_precision
+
+    @property
+    def available(self) -> bool:
+        """Keep historical and diagnostic sensors available during a feed outage."""
+        return super().available and (
+            not self.entity_description.requires_live
+            or bool((self.coordinator.data or {}).get("live_available"))
+        )
 
     @property
     def native_value(self) -> StateType:
