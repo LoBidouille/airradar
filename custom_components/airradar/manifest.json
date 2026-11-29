@@ -1,7 +1,12 @@
 {
   "domain": "airradar",
   "name": "AirRadar",
-  "version": "1.0.2",
+  "version": "1.0.3",
+  "codeowners": ["@LoBidouille"],
+  "documentation": "https://github.com/LoBidouille/airradar",
+  "issue_tracker": "https://github.com/LoBidouille/airradar/issues",
+  "after_dependencies": ["mqtt"],
+  "dependencies": ["http"],
   "config_flow": true,
   "single_config_entry": true,
   "integration_type": "service",

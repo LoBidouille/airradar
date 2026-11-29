@@ -1,0 +1,3 @@
+type: custom:airradar-card
+entity: sensor.airradar_radar
+tiles: true

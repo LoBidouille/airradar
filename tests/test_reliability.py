@@ -15,7 +15,7 @@ class CoordinatorHarness(AirRadarCoordinator):
     """Construct the coordinator without a Home Assistant event loop."""
 
     def __init__(self):
-        self.hass = SimpleNamespace(config=SimpleNamespace(latitude=43.0, longitude=5.0))
+        self.hass = SimpleNamespace(config=SimpleNamespace(latitude=43.0, longitude=5.0, time_zone="UTC"))
         self.entry = SimpleNamespace(data={}, options={})
         self._provider_not_before = {}
         self._active_ids = {}
@@ -23,7 +23,9 @@ class CoordinatorHarness(AirRadarCoordinator):
         self._last_success = None
         self._last_api_warning = None
         self._enrichment_cache = {}
-        self._history = []
+        self._history = SimpleNamespace(
+            today=lambda *_: (0, None), recent=list, latest=None, async_update_minima=AsyncMock(),
+        )
         self._cyd_recent = {}
         self.current_provider = None
         self.last_error = None

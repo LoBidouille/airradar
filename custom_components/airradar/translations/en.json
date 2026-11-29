@@ -10,19 +10,25 @@
           "altitude_m": "Maximum alert altitude (m)",
           "poll_interval": "Polling interval (seconds)",
           "notifications": "Enable direct notifications",
-          "notify_service": "Notification action (optional)"
+          "notify_service": "Notification action (optional)",
+          "passage_source": "Passage source",
+          "cyd_topic": "CYD passage MQTT topic"
         },
         "data_description": {
           "distance_km": "An aircraft must be within this distance to trigger a passage.",
           "altitude_m": "An aircraft must be below this altitude to trigger a passage.",
-          "poll_interval": "How often AirRadar queries ADSB.lol. 15 seconds is recommended.",
+          "poll_interval": "Requested polling interval. AirRadar honours each provider’s rate limit.",
           "notifications": "Send a phone notification directly when a new passage is detected.",
-          "notify_service": "Example: `notify.mobile_app_iphone`. Leave empty to use only the AirRadar event entity."
+          "notify_service": "Example: `notify.mobile_app_iphone`. Leave empty to use only the AirRadar event entity.",
+          "passage_source": "Choose Home Assistant ADS-B alerts or passage events from the CYD. The map always uses the ADS-B feed.",
+          "cyd_topic": "Exact topic configured on your CYD. The default is cyd_air_radar/event/pass."
         }
       }
     },
     "error": {
-      "invalid_notify_service": "Enter an action starting with `notify.` or leave this field empty."
+      "invalid_notify_service": "Enter an action starting with `notify.` or leave this field empty.",
+      "invalid_cyd_topic": "Enter an exact MQTT topic without wildcards.",
+      "mqtt_not_configured": "Set up the MQTT integration in Home Assistant first."
     },
     "abort": {
       "single_instance_allowed": "AirRadar is already configured."
@@ -38,19 +44,25 @@
           "altitude_m": "Maximum alert altitude (m)",
           "poll_interval": "Polling interval (seconds)",
           "notifications": "Enable direct notifications",
-          "notify_service": "Notification action (optional)"
+          "notify_service": "Notification action (optional)",
+          "passage_source": "Passage source",
+          "cyd_topic": "CYD passage MQTT topic"
         },
         "data_description": {
           "distance_km": "An aircraft must be within this distance to trigger a passage.",
           "altitude_m": "An aircraft must be below this altitude to trigger a passage.",
-          "poll_interval": "How often AirRadar queries ADSB.lol.",
+          "poll_interval": "Requested polling interval. AirRadar honours each provider’s rate limit.",
           "notifications": "Send a phone notification directly when a passage is detected.",
-          "notify_service": "Example: `notify.mobile_app_iphone`."
+          "notify_service": "Example: `notify.mobile_app_iphone`.",
+          "passage_source": "Choose Home Assistant ADS-B alerts or passage events from the CYD. The map always uses the ADS-B feed.",
+          "cyd_topic": "Exact topic configured on your CYD. The default is cyd_air_radar/event/pass."
         }
       }
     },
     "error": {
-      "invalid_notify_service": "Enter an action starting with `notify.` or leave this field empty."
+      "invalid_notify_service": "Enter an action starting with `notify.` or leave this field empty.",
+      "invalid_cyd_topic": "Enter an exact MQTT topic without wildcards.",
+      "mqtt_not_configured": "Set up the MQTT integration in Home Assistant first."
     }
   }
 }

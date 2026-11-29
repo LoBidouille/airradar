@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, VERSION
 from .coordinator import AirRadarCoordinator
 
 PARALLEL_UPDATES = 0
@@ -30,18 +30,18 @@ class AirRadarPassageEvent(EventEntity):
     _attr_has_entity_name = True
     _attr_name = "Passage avion"
     _attr_icon = "mdi:airplane"
-    _attr_event_types = ["passage"]
 
     def __init__(self, coordinator: AirRadarCoordinator) -> None:
         """Initialize passage event."""
         self.coordinator = coordinator
+        self._attr_event_types = ["passage"]
         self._attr_unique_id = f"{coordinator.entry.entry_id}_passage"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, coordinator.entry.entry_id)},
             name="AirRadar",
             manufacturer="AirRadar",
-            model="ADSB.lol + ADSBDB",
-            sw_version="1.0.0",
+            model="Cloud ADS-B / CYD MQTT",
+            sw_version=VERSION,
         )
 
     async def async_added_to_hass(self) -> None:

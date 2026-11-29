@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfLength, UnitOfSpeed
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
@@ -33,6 +35,16 @@ def _nearest(data: dict[str, Any]) -> dict[str, Any]:
 
 def _last(data: dict[str, Any]) -> dict[str, Any]:
     return data.get("last_passage") or {}
+
+
+def _radar_attributes(data: dict[str, Any]) -> dict[str, Any]:
+    """Provide one bounded snapshot rather than creating entities for each aircraft."""
+    keys = (
+        "center", "aircraft", "aircraft_count", "adsb_provider", "last_success",
+        "last_error", "distance_limit_km", "altitude_limit_m", "passage_source",
+        "recent_passages", "passages_today", "closest_today",
+    )
+    return {key: data.get(key) for key in keys}
 
 
 SENSORS: tuple[AirRadarSensorDescription, ...] = (
@@ -115,6 +127,32 @@ SENSORS: tuple[AirRadarSensorDescription, ...] = (
         value_fn=lambda d: _last(d).get("distance_km"),
         requires_live=False,
     ),
+    AirRadarSensorDescription(
+        key="radar",
+        name="Radar",
+        icon="mdi:radar",
+        value_fn=lambda d: d.get("feed_status", "unavailable"),
+        attrs_fn=_radar_attributes,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        requires_live=False,
+    ),
+    AirRadarSensorDescription(
+        key="passages_today",
+        name="Passages aujourd'hui",
+        icon="mdi:counter",
+        value_fn=lambda d: d.get("passages_today", 0),
+        requires_live=False,
+    ),
+    AirRadarSensorDescription(
+        key="closest_today",
+        name="Survol le plus proche du jour",
+        icon="mdi:map-marker-distance",
+        native_unit_of_measurement=UnitOfLength.KILOMETERS,
+        suggested_display_precision=2,
+        value_fn=lambda d: (d.get("closest_today") or {}).get("min_distance_km"),
+        attrs_fn=lambda d: d.get("closest_today"),
+        requires_live=False,
+    ),
 )
 
 
@@ -145,6 +183,7 @@ class AirRadarSensor(AirRadarEntity, SensorEntity):
         self.entity_description = description
         self._attr_name = description.name
         self._attr_icon = description.icon
+        self._attr_entity_category = description.entity_category
         self._attr_native_unit_of_measurement = description.native_unit_of_measurement
         self._attr_suggested_display_precision = description.suggested_display_precision
 

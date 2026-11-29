@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -40,8 +40,11 @@ from .const import (
     MAX_RADAR_AIRCRAFT,
     MIN_PASSAGE_GRACE,
     PASSAGE_CLOUD,
+    PASSAGE_CYD,
     USER_AGENT,
 )
+from .cyd import parse_cyd_passage
+from .history import PassageHistory
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -109,8 +112,8 @@ def _retry_after(value: str | None) -> float:
         try:
             retry_at = parsedate_to_datetime(value)
             if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            return max(1, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                retry_at = retry_at.replace(tzinfo=UTC)
+            return max(1, (retry_at - datetime.now(UTC)).total_seconds())
         except (TypeError, ValueError, OverflowError):
             return 60
 
@@ -128,6 +131,8 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._initialized = False
         self._passage_listeners: set[Callable[[dict[str, Any]], None]] = set()
         self._enrichment_cache: dict[str, tuple[datetime, dict[str, str]]] = {}
+        self._history = PassageHistory(hass, entry.entry_id)
+        self._cyd_recent: dict[tuple[str, str], float] = {}
         self.last_passage: dict[str, Any] | None = None
         self.last_error: str | None = None
         self.current_provider: str | None = None
@@ -143,6 +148,11 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             ),
         )
+
+    async def _async_setup(self) -> None:
+        """Restore historical data before the first coordinator refresh."""
+        await self._history.async_load()
+        self.last_passage = self._history.latest
 
     @property
     def distance_limit_km(self) -> float:
@@ -266,7 +276,7 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not callsign:
             return {}
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         cached = self._enrichment_cache.get(callsign)
         if cached and now < cached[0]:
             return cached[1]
@@ -406,19 +416,42 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_process_passage(self, plane: dict[str, Any]) -> None:
         """Enrich, store, emit and optionally notify one new passage."""
-        enrichment = await self._async_enrich_callsign(plane["callsign"])
-
         passage = dict(plane)
+        passage["detected_at"] = datetime.now(UTC).isoformat()
+        passage["source"] = PASSAGE_CLOUD
+        enrichment = await self._async_enrich_callsign(plane["callsign"])
         if enrichment.get("company"):
             passage["company"] = enrichment["company"]
         if enrichment.get("route"):
             passage["route"] = enrichment["route"]
 
-        passage["detected_at"] = datetime.now(timezone.utc).isoformat()
-        self.last_passage = passage
+        await self._async_record_passage(passage)
 
+    async def _async_record_passage(self, passage: dict[str, Any]) -> None:
+        await self._history.async_add(passage)
+        self.last_passage = self._history.latest
         self._emit_passage(passage)
-        await self._async_notify(passage)
+        try:
+            await self._async_notify(passage)
+        except HomeAssistantError as err:
+            _LOGGER.warning("Notification AirRadar non envoyée (%s)", type(err).__name__)
+
+    async def async_receive_cyd_passage(self, payload: str, retained: bool) -> None:
+        """Publish one AirRadar passage from a new CYD MQTT message."""
+        if self.passage_source != PASSAGE_CYD or (passage := parse_cyd_passage(payload, retained)) is None:
+            return
+        key = (passage["callsign"].upper(), passage["registration"].upper())
+        now = monotonic()
+        self._cyd_recent = {identity: until for identity, until in self._cyd_recent.items() if until > now}
+        if key in self._cyd_recent:
+            return
+        self._cyd_recent[key] = now + 30
+        passage["source"] = PASSAGE_CYD
+        passage["detected_at"] = datetime.now(UTC).isoformat()
+        await self._async_record_passage(passage)
+        if self.data is not None:
+            self.data = self._snapshot(self.data, self.data["live_available"])
+            self.async_update_listeners()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Refresh the live snapshot and keep historical passages during an outage."""
@@ -427,13 +460,13 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except UpdateFailed as err:
             self.last_error = str(err)
             live_available = self._last_success is not None and (
-                datetime.now(timezone.utc) - self._last_success
+                datetime.now(UTC) - self._last_success
                 < max(timedelta(seconds=MAX_POSITION_AGE), self.update_interval * 2)
             )
             live = dict(self.data or {}) if live_available else {}
             return self._snapshot(live, live_available)
 
-        self._last_success = datetime.now(timezone.utc)
+        self._last_success = datetime.now(UTC)
         self.last_error = None
         planes_by_id: dict[str, dict[str, Any]] = {}
         for raw in raw_aircraft:
@@ -449,6 +482,9 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             nearest.update(await self._async_enrich_callsign(nearest["callsign"]))
 
         eligible, new_passages = self._observe_passages(planes)
+        if self.passage_source == PASSAGE_CLOUD:
+            await self._history.async_update_minima(planes, self._active_ids)
+            self.last_passage = self._history.latest
         for plane in new_passages:
             await self._async_process_passage(plane)
 
@@ -464,7 +500,10 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Keep a passage active through brief missed samples."""
         now = monotonic()
-        grace = max(MIN_PASSAGE_GRACE, self.update_interval.total_seconds() * 3)
+        provider_interval = next(
+            (interval for name, _, interval in ADSB_PROVIDERS if name == self.current_provider), 0
+        )
+        grace = max(MIN_PASSAGE_GRACE, self.update_interval.total_seconds() * 3, provider_interval * 3)
         distance_limit = self.distance_limit_km
         altitude_limit = self.altitude_limit_m
         eligible = []
@@ -491,6 +530,9 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return eligible, new
 
     def _snapshot(self, live: dict[str, Any], available: bool) -> dict[str, Any]:
+        total_today, closest_today = self._history.today(
+            self.hass.config.time_zone, datetime.now(UTC)
+        )
         return {
             "nearest": None,
             "aircraft_count": None,
@@ -499,9 +541,15 @@ class AirRadarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             **live,
             "live_available": available,
             "last_passage": self.last_passage,
+            "recent_passages": self._history.recent(),
+            "passages_today": total_today,
+            "closest_today": closest_today,
+            "center": [self.hass.config.latitude, self.hass.config.longitude],
             "distance_limit_km": self.distance_limit_km,
             "altitude_limit_m": self.altitude_limit_m,
             "adsb_provider": self.current_provider,
             "last_error": self.last_error,
             "last_success": self._last_success.isoformat() if self._last_success else None,
+            "feed_status": "degraded" if available and self.last_error else "live" if available else "unavailable",
+            "passage_source": self.passage_source,
         }

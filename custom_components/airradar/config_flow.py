@@ -5,18 +5,20 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigFlowResult, OptionsFlowWithReload
 from homeassistant.core import callback
 
 from .const import (
     CONF_ALTITUDE_M,
+    CONF_CYD_TOPIC,
     CONF_DISTANCE_KM,
     CONF_NOTIFICATIONS,
     CONF_NOTIFY_SERVICE,
+    CONF_PASSAGE_SOURCE,
     CONF_POLL_INTERVAL,
     DEFAULT_ALTITUDE_M,
+    DEFAULT_CYD_TOPIC,
     DEFAULT_DISTANCE_KM,
     DEFAULT_NOTIFICATIONS,
     DEFAULT_NOTIFY_SERVICE,
@@ -28,7 +30,10 @@ from .const import (
     MIN_ALTITUDE_M,
     MIN_DISTANCE_KM,
     MIN_POLL_INTERVAL,
+    PASSAGE_CLOUD,
+    PASSAGE_CYD,
 )
+from .cyd import valid_topic
 
 
 def _schema(values: dict[str, Any] | None = None) -> vol.Schema:
@@ -56,8 +61,33 @@ def _schema(values: dict[str, Any] | None = None) -> vol.Schema:
                 CONF_NOTIFY_SERVICE,
                 default=values.get(CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE),
             ): str,
+            vol.Required(
+                CONF_PASSAGE_SOURCE,
+                default=values.get(CONF_PASSAGE_SOURCE, PASSAGE_CLOUD),
+            ): vol.In({PASSAGE_CLOUD: "ADS-B (Cloud)", PASSAGE_CYD: "CYD (MQTT)"}),
+            vol.Optional(
+                CONF_CYD_TOPIC,
+                default=values.get(CONF_CYD_TOPIC, DEFAULT_CYD_TOPIC),
+            ): str,
         }
     )
+
+
+def _errors(values: dict[str, Any], mqtt_configured: bool) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    action = values.get(CONF_NOTIFY_SERVICE, "").strip()
+    values[CONF_NOTIFY_SERVICE] = action
+    if action and (not action.startswith("notify.") or not action[7:]):
+        errors[CONF_NOTIFY_SERVICE] = "invalid_notify_service"
+
+    if values.get(CONF_PASSAGE_SOURCE) == PASSAGE_CYD:
+        topic = values.get(CONF_CYD_TOPIC, DEFAULT_CYD_TOPIC).strip()
+        values[CONF_CYD_TOPIC] = topic
+        if not valid_topic(topic):
+            errors[CONF_CYD_TOPIC] = "invalid_cyd_topic"
+        if not mqtt_configured:
+            errors[CONF_PASSAGE_SOURCE] = "mqtt_not_configured"
+    return errors
 
 
 class AirRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -76,15 +106,7 @@ class AirRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            notify_service = user_input.get(CONF_NOTIFY_SERVICE, "").strip()
-            user_input[CONF_NOTIFY_SERVICE] = notify_service
-
-            if notify_service and (
-                "." not in notify_service
-                or not notify_service.startswith("notify.")
-            ):
-                errors[CONF_NOTIFY_SERVICE] = "invalid_notify_service"
-
+            errors = _errors(user_input, bool(self.hass.config_entries.async_entries("mqtt")))
             if not errors:
                 await self.async_set_unique_id("airradar_home")
                 self._abort_if_unique_id_configured()
@@ -115,15 +137,7 @@ class AirRadarOptionsFlow(OptionsFlowWithReload):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            notify_service = user_input.get(CONF_NOTIFY_SERVICE, "").strip()
-            user_input[CONF_NOTIFY_SERVICE] = notify_service
-
-            if notify_service and (
-                "." not in notify_service
-                or not notify_service.startswith("notify.")
-            ):
-                errors[CONF_NOTIFY_SERVICE] = "invalid_notify_service"
-
+            errors = _errors(user_input, bool(self.hass.config_entries.async_entries("mqtt")))
             if not errors:
                 return self.async_create_entry(data=user_input)
 

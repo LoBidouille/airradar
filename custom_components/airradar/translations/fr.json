@@ -10,19 +10,25 @@
           "altitude_m": "Altitude maximale d'alerte (m)",
           "poll_interval": "Fréquence d'interrogation (secondes)",
           "notifications": "Activer les notifications directes",
-          "notify_service": "Action de notification (facultatif)"
+          "notify_service": "Action de notification (facultatif)",
+          "passage_source": "Source des passages",
+          "cyd_topic": "Sujet MQTT des passages du CYD"
         },
         "data_description": {
           "distance_km": "L'avion doit être à cette distance ou moins pour déclencher un passage.",
           "altitude_m": "L'avion doit être à cette altitude ou moins pour déclencher un passage.",
-          "poll_interval": "Fréquence des appels ADSB.lol. 15 secondes est recommandé.",
+          "poll_interval": "Cadence souhaitée. AirRadar espace les appels selon le quota du fournisseur.",
           "notifications": "Envoie directement une notification au téléphone lorsqu'un nouveau passage est détecté.",
-          "notify_service": "Exemple : `notify.mobile_app_iphone`. Laisser vide pour utiliser uniquement l'entité événement AirRadar."
+          "notify_service": "Exemple : `notify.mobile_app_iphone`. Laisser vide pour utiliser uniquement l'entité événement AirRadar.",
+          "passage_source": "Choisis les alertes ADS-B de Home Assistant ou les événements du CYD. La carte utilise toujours le flux ADS-B.",
+          "cyd_topic": "Sujet exact configuré sur ton CYD. La valeur par défaut est cyd_air_radar/event/pass."
         }
       }
     },
     "error": {
-      "invalid_notify_service": "Indique une action commençant par `notify.` ou laisse ce champ vide."
+      "invalid_notify_service": "Indique une action commençant par `notify.` ou laisse ce champ vide.",
+      "invalid_cyd_topic": "Saisis un sujet MQTT exact, sans caractère générique.",
+      "mqtt_not_configured": "Configure d’abord l’intégration MQTT dans Home Assistant."
     },
     "abort": {
       "single_instance_allowed": "AirRadar est déjà configuré."
@@ -38,19 +44,25 @@
           "altitude_m": "Altitude maximale d'alerte (m)",
           "poll_interval": "Fréquence d'interrogation (secondes)",
           "notifications": "Activer les notifications directes",
-          "notify_service": "Action de notification (facultatif)"
+          "notify_service": "Action de notification (facultatif)",
+          "passage_source": "Source des passages",
+          "cyd_topic": "Sujet MQTT des passages du CYD"
         },
         "data_description": {
           "distance_km": "L'avion doit être à cette distance ou moins pour déclencher un passage.",
           "altitude_m": "L'avion doit être à cette altitude ou moins pour déclencher un passage.",
-          "poll_interval": "Fréquence des appels ADSB.lol.",
+          "poll_interval": "Cadence souhaitée. AirRadar espace les appels selon le quota du fournisseur.",
           "notifications": "Envoie directement une notification au téléphone lorsqu'un passage est détecté.",
-          "notify_service": "Exemple : `notify.mobile_app_iphone`."
+          "notify_service": "Exemple : `notify.mobile_app_iphone`.",
+          "passage_source": "Choisis les alertes ADS-B de Home Assistant ou les événements du CYD. La carte utilise toujours le flux ADS-B.",
+          "cyd_topic": "Sujet exact configuré sur ton CYD. La valeur par défaut est cyd_air_radar/event/pass."
         }
       }
     },
     "error": {
-      "invalid_notify_service": "Indique une action commençant par `notify.` ou laisse ce champ vide."
+      "invalid_notify_service": "Indique une action commençant par `notify.` ou laisse ce champ vide.",
+      "invalid_cyd_topic": "Saisis un sujet MQTT exact, sans caractère générique.",
+      "mqtt_not_configured": "Configure d’abord l’intégration MQTT dans Home Assistant."
     }
   }
 }

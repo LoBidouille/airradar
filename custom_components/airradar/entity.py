@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, VERSION
 from .coordinator import AirRadarCoordinator
 
 
@@ -22,6 +22,6 @@ class AirRadarEntity(CoordinatorEntity[AirRadarCoordinator]):
             identifiers={(DOMAIN, coordinator.entry.entry_id)},
             name="AirRadar",
             manufacturer="AirRadar",
-            model="ADSB.lol + ADSBDB",
-            sw_version="1.0.0",
+            model="Cloud ADS-B / CYD MQTT",
+            sw_version=VERSION,
         )

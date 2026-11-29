@@ -95,6 +95,10 @@ Elle est mise à jour à chaque nouveau passage correspondant aux critères conf
 
 # Installation avec HACS
 
+Pour installer le ZIP local, copiez le dossier `custom_components/airradar` de
+l’archive dans la configuration Home Assistant, puis redémarrez Home Assistant.
+Une entrée AirRadar déjà configurée reprend ses réglages après le redémarrage.
+
 ## 1. Ajouter le dépôt
 
 Dans Home Assistant :
@@ -171,11 +175,11 @@ Un avion à 10 000 m ne déclenchera donc pas l'alerte si votre limite est régl
 
 Fréquence à laquelle AirRadar interroge les données ADS-B.
 
-Valeur recommandée :
-
-```text
-15 secondes
-```
+Cadence souhaitée par défaut de 15 secondes. AirRadar applique une pause propre
+à chaque fournisseur et privilégie la dernière source disponible. Sans clé,
+ADSB.lol limite les appels à 500 par jour et par IP, soit un intervalle d’environ
+trois minutes. adsb.fi est proposé comme secours pour un usage personnel et non
+commercial.
 
 ---
 
@@ -205,6 +209,39 @@ Le champ peut également être laissé vide.
 
 AirRadar fonctionnera alors normalement et l'entité événement pourra être utilisée dans vos propres automatisations.
 
+## Carte et historique des survols
+
+Dans **Paramètres → Tableaux de bord → Ressources**, ajoutez
+`/airradar/airradar-card.js?v=1.0.3` comme **module JavaScript**. Ajoutez ensuite
+une carte manuelle avec ce YAML.
+
+```yaml
+type: custom:airradar-card
+entity: sensor.airradar_radar
+tiles: true
+```
+
+Si l’entité a été renommée, utilisez son identifiant actuel. La carte montre la
+source, l’heure du dernier relevé, la zone d’alerte et les avions proches.
+Appuyez sur un avion pour lire sa distance, son cap et son altitude.
+Avec `tiles: true`, le navigateur transmet la zone affichée et l’origine du tableau
+de bord à OpenStreetMap pour charger les tuiles visibles.
+Utilisez `tiles: false` pour une vue radar sans tuiles externes.
+
+Les 200 derniers passages sont conservés localement. En mode ADS-B, le survol le
+plus proche utilise la distance minimale observée pendant le passage. En mode
+CYD, il utilise la distance du message MQTT. Recorder peut exclure
+`sensor.airradar_radar` pour éviter d’archiver chaque position.
+
+## Mode compagnon CYD
+
+Dans les options d’AirRadar, choisissez **CYD (MQTT)** comme source des passages.
+Le sujet par défaut est `cyd_air_radar/event/pass`. La carte continue à utiliser
+le flux ADS-B. Les passages MQTT suivent les seuils configurés sur le CYD et
+alimentent la même entité événement et le même historique. Pour un seul message
+par passage, utilisez la notification directe d’AirRadar ou une seule
+automatisation branchée sur son événement.
+
 ---
 
 # Fonctionnement de la détection
@@ -230,6 +267,9 @@ Un avion approche :
 ```
 
 AirRadar génère donc **une seule alerte par passage**.
+
+Les positions âgées de plus de 45 secondes sont écartées. Un avion brièvement
+absent conserve son passage actif pendant au moins 90 secondes.
 
 Le réarmement est effectué lorsque l'avion sort au-delà de :
 
@@ -479,11 +519,10 @@ An aircraft flying at 10,000 m will therefore not trigger an alert if your limit
 
 How often AirRadar retrieves ADS-B information.
 
-Recommended value:
-
-```text
-15 seconds
-```
+The requested interval defaults to 15 seconds. AirRadar applies each provider's
+limits and remembers the last working provider. ADSB.lol allows 500 requests
+per IP per day without a key. adsb.fi is available as a fallback for personal,
+non-commercial use.
 
 ---
 
@@ -512,6 +551,17 @@ notify.mobile_app
 This field can also be left empty.
 
 AirRadar will continue working normally and the Event entity can be used in your own Home Assistant automations.
+
+## Dashboard and CYD mode
+
+Register `/airradar/airradar-card.js?v=1.0.3` as a JavaScript module in dashboard
+resources, then add a manual card using the example in [dashboard.yaml](dashboard.yaml).
+Set `tiles: false` to keep the map view from requesting OpenStreetMap tiles.
+AirRadar keeps up to 200 passages locally and reports the closest one of the day.
+
+Choose **CYD (MQTT)** in AirRadar options to receive passages from the CYD.
+The default topic is `cyd_air_radar/event/pass`. The map still uses the cloud
+feed, while the CYD's thresholds determine which MQTT passages are recorded.
 
 ---
 
